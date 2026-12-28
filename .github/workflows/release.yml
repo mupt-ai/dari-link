@@ -1,0 +1,239 @@
+name: Release
+
+# One tag releases dlink, Dari for Mac, and Dari for Windows at one version. The
+# apps carry the dari CLI that mupt-ai/dari released at the same tag, so each
+# waits for that release.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Azure trusts the windows-signing environment, restricted to v* tags on this repository.
+  WINDOWS_SIGNING: ${{ vars.WINDOWS_SIGNING == 'true' }}
+  WINDOWS_SIGNING_ACCOUNT: ${{ vars.WINDOWS_SIGNING_ACCOUNT }}
+  WINDOWS_SIGNING_PROFILE: ${{ vars.WINDOWS_SIGNING_PROFILE }}
+  WINDOWS_SIGNING_ENDPOINT: ${{ vars.WINDOWS_SIGNING_ENDPOINT }}
+
+jobs:
+  dlink:
+    runs-on: ubuntu-latest
+    environment: windows-signing
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        run: go vet ./... && go test ./...
+
+      - name: Sign in to Azure for Windows signing
+        if: env.WINDOWS_SIGNING == 'true'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Dari for Windows: the tray app with both CLIs beside it. Cross-compiled on Linux.
+  windows-app:
+    needs: dlink
+    runs-on: ubuntu-latest
+    environment: windows-signing
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Get this release's dari
+        run: scripts/get-dari.sh "$GITHUB_REF_NAME" windows "$RUNNER_TEMP/dari"
+
+      - name: Sign in to Azure for Windows signing
+        if: env.WINDOWS_SIGNING == 'true'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build Dari for Windows
+        run: DARI_BINARIES="$RUNNER_TEMP/dari" windows/build.sh "$GITHUB_REF_NAME"
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" windows/dist/*.zip --clobber
+
+      - name: Hash the final Windows bundles
+        working-directory: windows/dist
+        run: sha256sum "Dari-${GITHUB_REF_NAME#v}-windows-"{amd64,arm64}.zip > windows.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-hashes
+          path: windows/dist/windows.txt
+          if-no-files-found: error
+          overwrite: true
+
+  # Dari for Mac: the menu bar app with both CLIs inside. Signed and notarized
+  # when the Developer ID secrets exist, ad-hoc signed otherwise. It also signs
+  # the Windows app's update feed, with the tool Sparkle ships.
+  macos-app:
+    needs: windows-app
+    runs-on: macos-15
+    permissions:
+      contents: write
+    env:
+      HAS_MACOS_CERT: ${{ secrets.MACOS_CERT_P12 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        run: cd macos && swift test
+
+      - name: Get this release's dari
+        run: |
+          scripts/get-dari.sh "$GITHUB_REF_NAME" macOS "$RUNNER_TEMP/dari"
+          lipo -create -output "$RUNNER_TEMP/dari/universal" "$RUNNER_TEMP/dari/amd64/dari" "$RUNNER_TEMP/dari/arm64/dari"
+
+      - name: Import the Developer ID certificate
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        if: env.HAS_MACOS_CERT == 'true'
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password="$(uuidgen)"
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk -F'"' '/Developer ID Application/ { print $2; exit }')"
+          test -n "$identity"
+          echo "MACOS_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Build Dari.app
+        env:
+          DARI_BINARY: ${{ runner.temp }}/dari/universal
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          # Signs the update feeds; installed apps hold the public half.
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: macos/build.sh "$GITHUB_REF_NAME"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-hashes
+          path: ${{ runner.temp }}/update
+
+      - name: Sign the Windows update feed
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          SIGN_UPDATE: macos/.build/artifacts/sparkle/Sparkle/bin/sign_update
+        run: scripts/sign-update.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/update/windows.txt" "$RUNNER_TEMP/update/dari-link-update.txt"
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" "macos/dist/Dari-${GITHUB_REF_NAME#v}-macos.zip" macos/dist/Dari-macos.zip --clobber
+          # The feeds installed apps update from (releases/latest/download/...), last.
+          if [[ -f "$RUNNER_TEMP/update/dari-link-update.txt" ]]; then
+            gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/update/dari-link-update.txt" --clobber
+          fi
+          # Only for a build people can open: signed and notarized.
+          if [[ -f macos/dist/appcast.xml && -n "${MACOS_SIGN_IDENTITY:-}" ]]; then
+            gh release upload "$GITHUB_REF_NAME" macos/dist/appcast.xml --clobber
+          fi
+
+  # npm trusted publishing: no token. The package is checked in Dari's monorepo,
+  # against the gateway beside it; here it builds against the gateway mupt-ai/dari
+  # published at the same version.
+  npm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.19.0"
+          registry-url: https://registry.npmjs.org
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install npm with trusted publishing support
+        run: npm install --global npm@11
+
+      - name: Wait for this release's gateway
+        run: |
+          for attempt in $(seq 1 120); do
+            if npm view "@mupt-ai/dari-gateway@${GITHUB_REF_NAME#v}" version 2>/dev/null | grep -q .; then exit 0; fi
+            sleep 30
+          done
+          echo "@mupt-ai/dari-gateway has no ${GITHUB_REF_NAME#v} on npm" >&2
+          exit 1
+
+      # The lockfile names the monorepo's gateway, so it is resolved again.
+      - name: Set the release version
+        run: bun scripts/set-version.ts "$GITHUB_REF_NAME" && rm bun.lock && bun install
+
+      - name: Validate
+        run: bun run typecheck && bun run test && bun run build
+
+      # A version already on npm is skipped, so re-running a release is safe.
+      - name: Publish
+        working-directory: packages/link
+        run: |
+          if npm view "@mupt-ai/dari-link@${GITHUB_REF_NAME#v}" version >/dev/null 2>&1; then
+            echo "Already published; skipping."
+            exit 0
+          fi
+          npm publish --access public --provenance

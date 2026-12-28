@@ -1,0 +1,20 @@
+{
+  "name": "dari-link-workspace",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "bun run --filter '*' build",
+    "typecheck": "bun run --filter '*' typecheck",
+    "test": "bun run --filter '*' test"
+  },
+  "devDependencies": {
+    "@mupt-ai/dari-gateway": "file:../dari/packages/gateway",
+    "@types/bun": "^1.3.4",
+    "typescript": "^5.6.3"
+  },
+  "overrides": {
+    "@mupt-ai/dari-router": "file:../dari/packages/router"
+  }
+}

@@ -1,0 +1,3 @@
+[install]
+# Hoisted, so there is one gateway and types resolve by walking up.
+linker = "hoisted"

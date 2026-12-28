@@ -1,0 +1,57 @@
+# GoReleaser config for dlink. Docs: https://goreleaser.com
+version: 2
+
+project_name: dlink
+
+builds:
+  - id: dlink
+    main: ./cmd/dlink
+    binary: dlink
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    hooks:
+      # Windows executables are signed before they are archived and hashed.
+      post:
+        - cmd: >-
+            bash -c 'if [ "{{ .Os }}" = windows ] && [ "$WINDOWS_SIGNING" = true ]; then scripts/sign-windows.sh "{{ .Path }}"; fi'
+
+archives:
+  - name_template: >-
+      {{ .ProjectName }}_
+      {{- .Version }}_
+      {{- if eq .Os "darwin" }}macOS{{ else }}{{ .Os }}{{ end }}_
+      {{- if eq .Arch "amd64" }}x86_64{{ else }}{{ .Arch }}{{ end }}
+    files:
+      - README*
+      - LICENSE
+
+checksum:
+  name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  use: github
+  sort: asc
+
+release:
+  github:
+    owner: mupt-ai
+    name: dari-link
+  extra_files:
+    - glob: ./install.sh
+  draft: false
+  prerelease: auto
