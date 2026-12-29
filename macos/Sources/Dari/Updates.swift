@@ -14,6 +14,9 @@ final class Updates: NSObject, SPUUpdaterDelegate {
     /// Whether this copy can be updated: a release build, installed in
     /// Applications, not run from a read-only translocated copy.
     static var supported: Bool {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["DARI_GALLERY"] != nil { return true }
+        #endif
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         let release = version.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil
         return release && Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil

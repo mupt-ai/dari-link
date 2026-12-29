@@ -80,11 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             relaunch(Install.original, removing: nil)
             return true
         }
-        let alert = NSAlert()
-        alert.messageText = "Move Dari To Applications?"
-        alert.informativeText = "Dari keeps running in the menu bar and opens when you log in."
-        alert.addButton(withTitle: "Move To Applications")
-        alert.addButton(withTitle: "Not Now")
+        let alert = moveAlert()
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return false }
         do {
@@ -211,23 +207,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !status.needsSignIn {
             menu.addItem(headline(Self.title(for: state), color: Self.color(for: state)))
             if let email = status.userEmail {
-                menu.addItem(info("Signed In As \(email)"))
+                menu.addItem(info(email))
             }
         } else {
             menu.addItem(headline("Not Signed In", color: .tertiaryLabelColor))
-            menu.addItem(item("Sign In To Dari…", #selector(showPair)))
+            menu.addItem(item("Sign In…", #selector(showPair)))
         }
         // The local half: the plans on this Mac.
         menu.addItem(.separator())
         let groups = status.planGroups
-        if groups.isEmpty { menu.addItem(info("No Plans Yet")) }
-        for (group, plans) in groups {
-            menu.addItem(sectionHeader(group.rawValue))
-            for plan in plans {
-                let row = info(plan.title)
-                row.image = PlanLogo.image(plan.provider, size: 16)
-                menu.addItem(row)
-            }
+        if groups.isEmpty { menu.addItem(info("No Plans")) }
+        for plan in groups.flatMap(\.plans) {
+            let row = info(plan.providerName)
+            row.image = PlanLogo.image(plan.provider, size: 16)
+            menu.addItem(row)
         }
         menu.addItem(item("Manage…", #selector(manage)))
         menu.addItem(.separator())
@@ -249,11 +242,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.isEnabled = false
         return item
-    }
-
-    private func sectionHeader(_ title: String) -> NSMenuItem {
-        if #available(macOS 14, *) { return NSMenuItem.sectionHeader(title: title) }
-        return info(title)
     }
 
     /// The first row: a colored dot and the state, like a Wi-Fi network row.
@@ -297,12 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func manage() { manageWindow.present() }
 
     private func unpair() {
-        let alert = NSAlert()
-        alert.messageText = "Sign Out Of Dari?"
-        alert.informativeText = "Apps you connected stop reaching this Mac. Its plans stay on it."
-        alert.addButton(withTitle: "Sign Out")
-        alert.addButton(withTitle: "Cancel")
-        alert.buttons.first?.hasDestructiveAction = true
+        let alert = signOutAlert()
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         perform(["unpair"])
@@ -326,10 +309,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func show(_ error: Error) {
+    private func moveAlert() -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = "Move Dari To Applications?"
+        alert.informativeText = "So it opens when you log in."
+        alert.addButton(withTitle: "Move To Applications")
+        alert.addButton(withTitle: "Not Now")
+        return alert
+    }
+
+    private func signOutAlert() -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = "Sign Out Of Dari?"
+        alert.informativeText = "Apps will stop reaching this Mac."
+        alert.addButton(withTitle: "Sign Out")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        return alert
+    }
+
+    private func errorAlert(_ error: Error) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = "Something Went Wrong"
         alert.informativeText = error.localizedDescription
+        return alert
+    }
+
+    private func show(_ error: Error) {
+        let alert = errorAlert(error)
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
     }
@@ -355,8 +362,35 @@ private func editMenu() -> NSMenu {
     return main
 }
 
+#if DEBUG
+extension AppDelegate {
+    /// The menu's states and the app's alerts, with made-up data (Gallery.swift).
+    func galleryMenu(_ next: LinkStatus?) -> NSMenu {
+        status = next
+        menu.autoenablesItems = false
+        rebuildMenu()
+        return menu
+    }
+
+    func galleryScreens(_ shot: (String, String, NSWindow) -> Void, alert: (String, String, NSAlert) -> Void) {
+        pairWindow.galleryScreens(shot)
+        manageWindow.galleryScreens(shot)
+        alert("alert-move", "Move To Applications", moveAlert())
+        alert("alert-remove-plan", "Remove A Plan", manageWindow.galleryRemoveAlert())
+        alert("alert-remove-failed", "Plan Not Removed", manageWindow.galleryRemoveFailedAlert())
+        alert("alert-model-failed", "Why A Model Failed", manageWindow.galleryModelAlert(restarts: false))
+        alert("alert-model-auto-start", "Why A Model Failed, Starts With Dari", manageWindow.galleryModelAlert(restarts: true))
+        alert("alert-sign-out", "Sign Out", signOutAlert())
+        alert("alert-error", "Something Failed", errorAlert(CocoaError(.fileNoSuchFile)))
+    }
+}
+#endif
+
 MainActor.assumeIsolated {
     let app = NSApplication.shared
+    #if DEBUG
+    if let dir = ProcessInfo.processInfo.environment["DARI_GALLERY"] { Gallery.run(to: URL(fileURLWithPath: dir)) }
+    #endif
     let delegate = AppDelegate()
     app.delegate = delegate
     app.setActivationPolicy(.accessory)

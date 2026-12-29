@@ -239,14 +239,16 @@ class HoverButton: NSButton {
 /// A square icon button at a row's end, as Link's remove.
 final class IconButton: HoverButton {
     private let icon = NSImageView()
+    private let color: NSColor
 
-    init(symbol: String, label: String, handler: @escaping () -> Void) {
+    init(symbol: String, label: String, color: NSColor = Theme.faint, handler: @escaping () -> Void) {
+        self.color = color
         super.init(handler: handler)
         setAccessibilityLabel(label)
         toolTip = label
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
-        icon.contentTintColor = Theme.faint
+        icon.contentTintColor = color
         icon.translatesAutoresizingMaskIntoConstraints = false
         addSubview(icon)
         NSLayoutConstraint.activate([
@@ -257,7 +259,7 @@ final class IconButton: HoverButton {
         ])
     }
 
-    override func hoverChanged() { icon.contentTintColor = hovered ? Theme.ink : Theme.faint }
+    override func hoverChanged() { icon.contentTintColor = hovered ? Theme.ink : color }
 
     override func draw(_: NSRect) {
         guard hovered else { return }

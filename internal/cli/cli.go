@@ -159,7 +159,7 @@ func runPair(ctx context.Context, code, base string, start bool, out io.Writer) 
 	}, &pairing)
 	var refused *httpError
 	if errors.As(err, &refused) && (refused.status == http.StatusBadRequest || refused.status == http.StatusNotFound || refused.status == http.StatusGone) {
-		return errors.New("that code is expired or was already used; get a new one from Dari Link")
+		return errors.New("that code expired; get a new one")
 	}
 	if err != nil {
 		return fmt.Errorf("pair this computer: %w", err)

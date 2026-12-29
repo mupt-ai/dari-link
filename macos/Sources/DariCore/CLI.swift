@@ -43,7 +43,7 @@ public struct LinkStatus: Decodable, Equatable {
         public var providerName: String {
             if provider == "openai_codex" {
                 switch signIn {
-                case "chatgpt": return "Sign in with ChatGPT"
+                case "chatgpt": return "ChatGPT"
                 case "codex": return "Codex"
                 default: return "ChatGPT"
                 }
@@ -179,10 +179,10 @@ public struct PlanKind: Equatable {
     }
 
     public static let chatGPT = PlanKind(provider: "openai_codex", alias: "codex", name: "ChatGPT",
-        detail: "Allow a supported app on this Mac to send requests directly to OpenAI.", signIn: "chatgpt")
+        detail: "OpenAI", signIn: "chatgpt")
     public static let localOnly = [
         PlanKind(provider: "openai_codex", alias: "codex", name: "Codex",
-                 detail: "Codex CLI sign-in uses your ChatGPT plan. No Dari Link sharing.", signIn: "codex"),
+                 detail: "OpenAI", signIn: "codex"),
         PlanKind(provider: "anthropic_claude_code", alias: "claude-code", name: "Claude", detail: "Anthropic"),
         PlanKind(provider: "xai_grok", alias: "grok", name: "Grok", detail: "xAI"),
         PlanKind(provider: "meta_muse", alias: "muse-code", name: "Muse", detail: "Meta"),
@@ -383,15 +383,16 @@ public func signInURL(base: String, state: String) -> URL {
 }
 
 /// Status polls read the cache every five seconds. Only a visible plans list
-/// needs provider refreshes, and not on every poll or rapid reopen.
+/// needs provider refreshes, and not on every poll or rapid reopen: once a
+/// minute, or when the user asks.
 public struct LimitRefresh {
     private var next = Date.distantPast
     private var running = false
 
     public init() {}
 
-    public mutating func begin(visible: Bool, status: LinkStatus?, now: Date = Date()) -> Bool {
-        guard visible, !running, now >= next, let status, status.gateway == "running",
+    public mutating func begin(visible: Bool, status: LinkStatus?, asked: Bool = false, now: Date = Date()) -> Bool {
+        guard visible, !running, asked || now >= next, let status, status.gateway == "running",
               status.hasRefreshablePlans else { return false }
         running = true
         next = now.addingTimeInterval(60)

@@ -9,7 +9,10 @@ public final class LocalSharing {
 
     public init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
-    public var enabled: Bool { defaults.dictionary(forKey: key) != nil }
+    public var enabled: Bool { model != nil }
+
+    /// The model that starts with Dari.
+    public var model: String? { defaults.dictionary(forKey: key)?["model"] as? String }
 
     public func enable(_ model: String, for status: LinkStatus) {
         checked = true

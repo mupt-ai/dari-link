@@ -169,7 +169,7 @@ import Testing
           {"id":"h","provider":"local"}]}
         """
         let status = try JSONDecoder().decode(LinkStatus.self, from: Data(json.utf8))
-        #expect(status.plans.prefix(2).map(\.title) == ["Sign in with ChatGPT", "Codex"])
+        #expect(status.plans.prefix(2).map(\.title) == ["ChatGPT", "Codex"])
         return Dictionary(uniqueKeysWithValues: status.planGroups.map { ($0.group, $0.plans.map(\.id)) })
     }
     let online = try groups("connected")

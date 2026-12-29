@@ -18,9 +18,10 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
     private var status: LinkStatus?
     private struct LocalModel: Decodable, Equatable {
         let name: String
+        /// The context this Mac has the memory for; none when it cannot run the model.
         let limit: Int
         let installed: Bool
-        let minimumGB: Int
+        var usable: Bool { installed || limit > 0 }
         let downloadGB: Double
         var title: String {
             switch name {
@@ -36,16 +37,33 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         let models: [LocalModel]
         let active: String?
         let ready, stopping, signedIn: Bool
+        let downloading: String?
+        let errors: [String: String]
         let error: String?
     }
     private var visibleModelPicker: ModelPickerState?
-    private let sharing = LocalSharing()
+    private let sharing: LocalSharing = {
+        #if DEBUG
+        // Drawing the gallery leaves this Mac's own choice alone.
+        if ProcessInfo.processInfo.environment["DARI_GALLERY"] != nil {
+            return LocalSharing(defaults: UserDefaults(suiteName: "dev.dari.gallery")!)
+        }
+        #endif
+        return LocalSharing()
+    }()
     private var localProcess: Process?
     private var activeModel: String?
     private var ready = false
     private var stopping = false
     private var modelListError: String?
-    private var localError: String?
+    // Why a model did not run or download, shown from its own row.
+    private var modelErrors: [String: String] = [:]
+    // One at a time, and never beside a model that is starting: both install
+    // the same runtime.
+    private var downloading: String?
+    // Reads of the models can end out of order: none replaces a later one's.
+    private var modelReads = 0
+    private var modelsFrom = 0
     private var lastMessage: String?
     private var shown = false
     private let listPane = NSStackView()
@@ -66,12 +84,12 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
     private let connectTitle = Text.heading("")
     private let connectHelper = Text.wrapping("", size: 14, color: Theme.muted)
     private let userCode = Text.label("", size: 26, weight: .medium, color: Theme.ink)
-    private let input = CodeField(placeholder: "", size: 14)
+    private let input = CodeField(placeholder: "", size: 14, code: false)
     private let note = Text.wrapping("", size: 12, color: Theme.faint)
     private let message = Text.wrapping("", size: 12, color: Theme.error)
     private let spinner = NSProgressIndicator()
-    private let primary = PrimaryButton()
-    private let cancelButton = LinkButton()
+    private let primary = ActionButton(filled: true)
+    private let cancelButton = ActionButton(filled: false)
 
     init() {
         let window = NSWindow(
@@ -148,6 +166,7 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         connectPane.setCustomSpacing(8, after: connectTitle)
         connectPane.setCustomSpacing(24, after: connectHelper)
         connectPane.setCustomSpacing(8, after: primary)
+        connectPane.setCustomSpacing(20, after: spinner)
         connectPane.isHidden = true
 
         let header = Header()
@@ -183,7 +202,7 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
             pickPane.widthAnchor.constraint(equalTo: root.widthAnchor),
             connectPane.widthAnchor.constraint(equalTo: root.widthAnchor),
         ])
-        for view in [connectHelper, input, note, message, primary] as [NSView] {
+        for view in [connectHelper, input, note, message, primary, cancelButton] as [NSView] {
             view.widthAnchor.constraint(equalTo: connectPane.widthAnchor).isActive = true
         }
     }
@@ -206,6 +225,7 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
             ))
         }
         window?.makeKeyAndOrderFront(nil)
+        listPane.scroll(NSPoint(x: 0, y: listPane.bounds.maxY))
         refreshLimitsIfNeeded(status)
         // Plans are read from this Mac's gateway, so it is started to show them.
         if let status, status.gateway != "running" {
@@ -228,7 +248,7 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
                 stopSharing()
             } else if let name = sharing.resume(for: next) {
                 do { try share(name, restoring: true) }
-                catch { localError = error.localizedDescription }
+                catch { modelErrors[name] = error.localizedDescription }
             }
         }
         shown = true
@@ -244,52 +264,39 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         let otherGroups = groups.filter { $0.group != .shareable }
         let now = Date()
 
-        add(Text.heading("Your Plans"), above: 0)
+        let heading = NSStackView(views: [Text.heading("Your Plans"), NSView()])
         if status?.hasRefreshablePlans == true {
-            add(Text.label("Limits refresh automatically and are never shared via Dari Link.",
-                           size: 12, weight: .regular, color: Theme.muted), above: 5)
-            if let limitsError { add(Text.wrapping(limitsError, size: 12, color: Theme.warning), above: 6) }
+            heading.addArrangedSubview(IconButton(symbol: "arrow.clockwise", label: limitsError ?? "Refresh Limits",
+                                                  color: limitsError == nil ? Theme.faint : Theme.warning) { [weak self] in
+                self?.refreshLimitsIfNeeded(self?.status, asked: true)
+            })
         }
-        for (group, accounts) in otherGroups {
-            add(Text.label(group.rawValue, size: 13, weight: .medium, color: Theme.muted), above: 18)
-            add(LinkList(rows: accounts.map { planRow($0, now: now) }), above: 8)
-        }
-        let addPlan = QuietLink("Add A Plan", symbol: "plus") { [weak self] in self?.showPlanPicker() }
-        add(addPlan, above: otherGroups.isEmpty ? 6 : 10, fill: false)
+        add(heading, above: 0)
+        // One list: each row says what is wrong with its plan.
+        let plans = otherGroups.flatMap(\.plans)
+        if !plans.isEmpty { add(LinkList(rows: plans.map { planRow($0, now: now) }), above: 14) }
+        add(QuietLink("Add A Plan", symbol: "plus") { [weak self] in self?.showPlanPicker() },
+            above: plans.isEmpty ? 6 : 10, fill: false)
 
-        let modelError = localError ?? modelListError
-        let showLocalModels = !localModels.isEmpty || modelError != nil
-        if showLocalModels || !chatGPT.isEmpty {
-            add(Text.heading("Shareable Models"), above: 26)
-        }
-        if showLocalModels {
-            add(Text.label("Local Models", size: 13, weight: .medium, color: Theme.muted), above: 14)
-            let installed = localModels.filter { $0.installed || $0.name == activeModel }
-            if !installed.isEmpty {
-                add(LinkList(rows: installed.map(modelRow)), above: 8)
+        // What apps the user approves can use: local models and ChatGPT.
+        if !localModels.isEmpty || modelListError != nil || !chatGPT.isEmpty {
+            add(Text.heading("Shareable Plans"), above: 26)
+            let installed = localModels.filter {
+                $0.installed || $0.name == activeModel || downloading == $0.name || modelErrors[$0.name] != nil
             }
+            let rows = installed.map(modelRow) + chatGPT.map { planRow($0, now: now) }
+            if !rows.isEmpty { add(LinkList(rows: rows), above: 14) }
             if !localModels.isEmpty {
                 let addModel = QuietLink("Add A Model", symbol: "plus") { [weak self] in self?.showModelPicker() }
-                add(addModel, above: installed.isEmpty ? 6 : 10, fill: false)
+                add(addModel, above: rows.isEmpty ? 6 : 10, fill: false)
             }
-            if let modelError {
-                add(Text.wrapping(modelError, size: 12, color: Theme.warning), above: 10)
-                if localProcess == nil, sharing.enabled {
-                    add(QuietLink("Disable Automatic Start", symbol: nil) { [weak self] in
-                        self?.sharing.disable()
-                        self?.rebuildList()
-                    }, above: 8, fill: false)
-                }
+            if let modelListError {
+                add(Text.wrapping(modelListError, size: 12, color: Theme.warning), above: 10)
             }
-        }
-
-        if !chatGPT.isEmpty {
-            add(Text.label("Sign in with ChatGPT", size: 13, weight: .medium, color: Theme.muted), above: 14)
-            add(LinkList(rows: chatGPT.map { planRow($0, now: now, underChatGPT: true) }), above: 8)
         }
 
         add(Text.label("This Mac", size: 12, weight: .regular, color: Theme.faint), above: 24)
-        add(LinkList(rows: [macRow(plans: groups.reduce(0) { $0 + $1.plans.count }, now: now)]), above: 8)
+        add(LinkList(rows: [macRow(now: now)]), above: 8)
 
         // As Link's side: who is signed in, and Sign Out.
         if let status, !status.needsSignIn {
@@ -311,16 +318,16 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         }
     }
 
-    private func refreshLimitsIfNeeded(_ snapshot: LinkStatus?) {
+    private func refreshLimitsIfNeeded(_ snapshot: LinkStatus?, asked: Bool = false) {
         let visible = window?.isVisible == true && window?.isMiniaturized == false && !scroll.isHidden
-        guard limitRefresh.begin(visible: visible, status: snapshot) else { return }
+        guard limitRefresh.begin(visible: visible, status: snapshot, asked: asked) else { return }
         Task {
             let previous = limitsError
             do {
                 _ = try await DariCLI.run(["accounts", "limits"])
                 limitsError = nil
             } catch {
-                limitsError = "Couldn’t refresh limits. Showing saved readings."
+                limitsError = "Couldn’t Refresh Limits"
             }
             limitRefresh.finish()
             if previous != limitsError { rebuildList() }
@@ -328,10 +335,9 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         }
     }
 
-    private func planRow(_ plan: LinkStatus.Plan, now: Date, underChatGPT: Bool = false) -> NSView {
+    private func planRow(_ plan: LinkStatus.Plan, now: Date) -> NSView {
         let logo = PlanLogo.image(plan.provider, size: 20)
         let held = plan.heldUntil(now: now)
-        let used = plan.lastUsed.map { "Used " + Self.since($0, now: now) }
         var badges: [NSView] = []
         if plan.needsReconnect == true {
             badges.append(Badge("Sign In Again", .warning))
@@ -339,13 +345,15 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
             badges.append(Badge("Sign-In Unknown", .neutral))
         } else if held != nil {
             badges.append(Badge("At Limit", .warning))
+        } else if plan.signIn == "chatgpt", plan.linkEligible != true || status?.state != .online {
+            badges.append(Badge("Not Shared", .neutral))
         }
         let remove = IconButton(symbol: "trash", label: "Remove \(plan.title)") { [weak self] in self?.remove(plan) }
         let row = linkRow(
             icon: rowIcon(logo: logo, label: plan.providerName),
-            title: underChatGPT ? (plan.detail ?? "ChatGPT") : plan.providerName,
+            title: plan.providerName,
             badges: badges,
-            detail: underChatGPT ? used : [plan.detail, used].compactMap { $0 }.joined(separator: " · "),
+            detail: plan.detail,
             trailing: [remove]
         )
         guard let limits = status?.localLimits?[plan.id], !limits.isEmpty else { return row }
@@ -369,23 +377,18 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
             return Text.wrapping(limit.detail ?? "Usage unavailable", size: 12, color: Theme.muted)
         }
         let color = limit.freshness != "fresh" ? Theme.faint : left <= 10 ? Theme.warning : Theme.mint
-        let title = Text.label(label == "5 Hour" ? "5-Hour Session" : label, size: 13, weight: .medium, color: Theme.ink)
+        let title = Text.label(label == "5 Hour" ? "5-Hour" : label, size: 13, weight: .medium, color: Theme.ink)
         title.lineBreakMode = .byTruncatingTail
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let value = Text.label("\(left.formatted())% left", size: 13, weight: .semibold,
                                color: left == 0 ? Theme.error : Theme.ink)
-        let heading = NSStackView(views: [title, NSView(), value])
+        let resetText = Text.label("Resets in \(reset)", size: 12, weight: .regular, color: Theme.faint)
+        let heading = NSStackView(views: [title, resetText, NSView(), value])
         let bar = QuotaBar(label: label, left: left, even: limit.evenLeft, color: color)
-        let resetText = Text.label("Resets in \(reset)", size: 12, weight: .regular, color: Theme.muted)
-        let footer = NSStackView(views: [resetText, NSView()])
-        if let even = limit.evenLeft {
-            footer.addArrangedSubview(Text.label("Even pace: \(Int(even.rounded()))% left", size: 12,
-                                                 weight: .regular, color: Theme.muted))
-        } else if let detail = limit.detail {
-            footer.addArrangedSubview(Text.label(detail, size: 12, weight: .regular,
-                                                 color: limit.freshness == "fresh" ? Theme.muted : Theme.warning))
+        let stack = NSStackView(views: [heading, bar])
+        if limit.evenLeft == nil, limit.freshness != "fresh", let detail = limit.detail {
+            stack.addArrangedSubview(Text.label(detail, size: 12, weight: .regular, color: Theme.warning))
         }
-        let stack = NSStackView(views: [heading, bar, footer])
         stack.orientation = .vertical
         stack.spacing = 2
         for view in stack.arrangedSubviews { view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
@@ -393,20 +396,20 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
     }
 
     /// This Mac: whether apps reach it, and what it is serving.
-    private func macRow(plans: Int, now: Date) -> NSView {
+    private func macRow(now: Date) -> NSView {
         let icon = rowIcon(logo: nil, symbol: "laptopcomputer", label: nil)
         let name = status?.device.name ?? Host.current().localizedName ?? "This Mac"
         guard let status, !status.needsSignIn else {
-            return linkRow(icon: icon, title: name, detail: "Sign in to share eligible plans or local models.",
+            return linkRow(icon: icon, title: name, detail: "Not signed in",
                            trailing: [RowButton("Sign In", filled: true) { [weak self] in self?.onSignIn?() }])
         }
         let serving = status.serving
-        let detail = if let active = serving?.active, active > 0 {
+        let detail: String? = if let active = serving?.active, active > 0 {
             "Serving \(active) \(active == 1 ? "request" : "requests")"
         } else if let last = serving?.last {
             "Last served " + Self.since(last, now: now)
         } else {
-            "\(plans) \(plans == 1 ? "plan" : "plans")"
+            nil
         }
         let badge = switch status.state {
         case .online: Badge("Online", .ok)
@@ -438,18 +441,31 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         Task {
             await refreshModels()
             rebuildList()
-            if pickLocal && !scroll.isHidden && !localModels.isEmpty && !localModels.contains(where: { $0.installed }) {
+            // With no model for this Mac, the picker says so.
+            if pickLocal && !scroll.isHidden && modelListError == nil && !localModels.contains(where: { $0.installed }) {
                 showModelPicker()
             }
         }
     }
 
     private func refreshModels() async {
+        modelReads += 1
+        let read = modelReads
+        // Success or failure, the newest read that ends is the one shown.
+        let result: Result<[LocalModel], Error>
         do {
             let data = try await DariCLI.run(["local", "options"])
-            localModels = try JSONDecoder().decode([LocalModel].self, from: data)
-            modelListError = nil
+            result = .success(try JSONDecoder().decode([LocalModel].self, from: data))
         } catch {
+            result = .failure(error)
+        }
+        guard read > modelsFrom else { return }
+        modelsFrom = read
+        switch result {
+        case .success(let models):
+            localModels = models.filter(\.usable)
+            modelListError = nil
+        case .failure(let error):
             modelListError = error.localizedDescription
         }
     }
@@ -458,23 +474,26 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         // A status poll can change usage or serving counts mid-click. Keep
         // the picker controls in place unless their own inputs changed.
         let picker = ModelPickerState(models: localModels, active: activeModel, ready: ready,
-                                      stopping: stopping, signedIn: status?.needsSignIn == false, error: modelListError)
+                                      stopping: stopping, signedIn: status?.needsSignIn == false,
+                                      downloading: downloading, errors: modelErrors, error: modelListError)
         guard picker != visibleModelPicker else { return }
         visibleModelPicker = picker
         let rows = picker.models.map { model in
             let active = activeModel == model.name
-            var detail = "\(model.minimumGB) GB RAM minimum"
-            if !model.installed && !active { detail += " · \(model.downloadGB.formatted()) GB download" }
-            if model.limit > 0 { detail += " · \(model.limit / 1024)K context" }
-            let action: NSView
+            let detail = model.installed || active ? nil
+                : "\(model.downloadGB.formatted()) GB download"
+            let action: NSView?
             if active {
                 action = Badge(stopping ? "Stopping…" : ready ? "Running" : "Preparing…", ready && !stopping ? .ok : .neutral)
             } else if model.installed {
                 action = Badge("Installed", .neutral)
-            } else if model.limit == 0 {
-                action = Badge("Not Enough Memory", .warning)
+            } else if downloading == model.name {
+                action = Badge("Downloading…", .neutral)
+            } else if downloading != nil || (activeModel != nil && (!ready || stopping)) {
+                action = nil
             } else if activeModel != nil {
-                action = Badge("Available", .neutral)
+                // One model runs at a time; another can still be downloaded.
+                action = RowButton("Download") { [weak self] in self?.downloadModel(model.name) }
             } else {
                 action = RowButton(picker.signedIn ? "Download & Enable" : "Sign In") { [weak self] in
                     self?.showList()
@@ -482,33 +501,35 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
                 }
             }
             return linkRow(icon: rowIcon(logo: nil, symbol: "cpu", label: nil), title: model.title,
-                           detail: detail, trailing: [action])
+                           detail: detail, trailing: errorButton(model) + [action].compactMap { $0 })
         }
-        showPicker("Add A Model") {
+        // Leaving does not stop a download.
+        showPicker("Add A Model", leave: "Back") {
             if !rows.isEmpty { add(LinkList(rows: rows), above: 20, to: pickPane) }
             if let modelListError {
                 add(Text.wrapping(modelListError, size: 12, color: Theme.warning), above: 12, to: pickPane)
             } else if rows.isEmpty {
-                add(Text.wrapping("No local models are available on this Mac.", size: 12, color: Theme.muted), above: 12, to: pickPane)
-            } else if activeModel != nil && localModels.contains(where: { !$0.installed && $0.limit > 0 && $0.name != activeModel }) {
-                add(Text.wrapping("Turn off the current model in Local Models before enabling another.",
-                                  size: 12, color: Theme.muted), above: 12, to: pickPane)
+                add(Text.wrapping("None available for this Mac.", size: 12, color: Theme.muted), above: 12, to: pickPane)
             }
         }
     }
 
     private func modelRow(_ model: LocalModel) -> NSView {
         let active = activeModel == model.name
-        let detail = active ? (stopping ? "Stopping…" : ready ? "Running on this Mac" : "Preparing model…") : "On this Mac"
-        var actions: [NSView] = []
-        if active || status?.needsSignIn == false {
+        let detail = active ? (stopping ? "Stopping…" : ready ? "Running" : "Preparing…")
+            : downloading == model.name ? "Downloading…" : nil
+        var actions = errorButton(model)
+        if downloading == model.name {
+            // Nothing to turn on yet.
+        } else if active || status?.needsSignIn == false {
             let toggle = NSSwitch()
             toggle.controlSize = .small
             toggle.identifier = NSUserInterfaceItemIdentifier(model.name)
             toggle.setAccessibilityLabel("Enable \(model.title) for Dari Link")
             toggle.state = active && !stopping ? .on : .off
-            toggle.isEnabled = !stopping && (active || activeModel == nil)
-            toggle.toolTip = toggle.isEnabled ? "Run \(model.title) for approved apps" : "Turn off the current model first"
+            toggle.isEnabled = !stopping && (active || (activeModel == nil && downloading == nil))
+            toggle.toolTip = toggle.isEnabled ? "Run \(model.title) for approved apps"
+                : activeModel == nil ? "Wait for the download" : "Turn off the current model first"
             toggle.target = self
             toggle.action = #selector(toggleModel(_:))
             actions.append(toggle)
@@ -519,6 +540,42 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
                        detail: detail, trailing: actions)
     }
 
+    /// A mark at the end of a row whose model did not run, which says why.
+    private func errorButton(_ model: LocalModel) -> [NSView] {
+        guard let error = modelErrors[model.name] else { return [] }
+        return [IconButton(symbol: "exclamationmark.circle", label: error, color: Theme.error) { [weak self] in
+            guard let self, let window = self.window else { return }
+            self.modelErrorAlert(model, error).beginSheetModal(for: window) { answer in
+                if answer == .alertSecondButtonReturn { self.sharing.disable() }
+            }
+        }]
+    }
+
+    private func modelErrorAlert(_ model: LocalModel, _ error: String) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = model.installed ? "\(model.title) Isn’t Running" : "Could Not Download \(model.title)"
+        alert.informativeText = error
+        alert.addButton(withTitle: "OK")
+        // It is tried again whenever Dari opens.
+        if localProcess == nil, sharing.model == model.name { alert.addButton(withTitle: "Disable Automatic Start") }
+        return alert
+    }
+
+    /// Downloads a model without running it.
+    private func downloadModel(_ name: String) {
+        guard downloading == nil, ready, !stopping else { return }
+        downloading = name
+        modelErrors[name] = nil
+        rebuildList()
+        Task {
+            do { _ = try await DariCLI.run(["local", "pull", name]) }
+            catch { modelErrors[name] = error.localizedDescription }
+            await refreshModels()
+            downloading = nil
+            rebuildList()
+        }
+    }
+
     @objc private func toggleModel(_ sender: NSSwitch) {
         guard let name = sender.identifier?.rawValue else { return }
         if sender.state == .on { enableModel(name) }
@@ -526,11 +583,11 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
     }
 
     private func enableModel(_ name: String) {
-        guard localProcess == nil else { return }
+        guard localProcess == nil, downloading == nil else { return }
         guard status?.needsSignIn == false else { onSignIn?(); return }
         sharing.disable()
         do { try share(name) }
-        catch { localError = error.localizedDescription; rebuildList() }
+        catch { modelErrors[name] = error.localizedDescription; rebuildList() }
     }
 
     private func share(_ name: String, restoring: Bool = false) throws {
@@ -545,7 +602,7 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         child.standardError = errors
         try child.run()
         activeModel = name
-        localError = nil
+        modelErrors[name] = nil
         localProcess = child
         rebuildList()
         DispatchQueue.global().async {
@@ -575,7 +632,7 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
             Task { @MainActor in
                 guard self.localProcess === process else { return }
                 if !self.stopping {
-                    self.localError = self.lastMessage ?? "Could not share this model."
+                    self.modelErrors[name] = self.lastMessage ?? "The model stopped."
                 }
                 // Keep the current row until the download state is known, even
                 // if sharing exited before becoming ready.
@@ -614,8 +671,8 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
     }
 
     private func showPlanPicker(chatGPTOnly: Bool = false) {
-        showPicker(chatGPTOnly ? "Share via Dari Link" : "Add A Plan") {
-            if !chatGPTOnly { pickerLabel("Share via Dari Link") }
+        showPicker(chatGPTOnly ? "Share ChatGPT" : "Add A Plan") {
+            if !chatGPTOnly { pickerLabel("Shareable") }
             add(LinkList(rows: [planChoice(.chatGPT)]), above: 8, to: pickPane)
             if !chatGPTOnly {
                 pickerLabel("This Mac Only")
@@ -628,17 +685,15 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         add(Text.label(title, size: 13, weight: .medium, color: Theme.muted), above: 18, to: pickPane)
     }
 
-    private func showPicker(_ title: String, content: () -> Void) {
+    private func showPicker(_ title: String, leave: String = "Cancel", content: () -> Void) {
         for view in pickPane.arrangedSubviews { view.removeFromSuperview() }
         add(Text.heading(title), above: 0, to: pickPane)
         content()
-        let back = LinkButton()
-        back.title = "Cancel"
+        let back = ActionButton(filled: false)
+        back.title = leave
         back.target = self
         back.action = #selector(cancel)
-        let line = NSStackView(views: [back])
-        line.alignment = .centerY
-        add(line, above: 16, to: pickPane)
+        add(back, above: 20, to: pickPane)
         scroll.isHidden = true
         connectPane.isHidden = true
         pickPane.isHidden = false
@@ -651,24 +706,33 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         cancel()
     }
 
-    private func remove(_ plan: LinkStatus.Plan) {
-        guard let window else { return }
+    private func removeAlert(_ plan: LinkStatus.Plan) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = "Remove \(plan.providerName)?"
-        alert.informativeText = "\(plan.title) will be signed out on this Mac. Apps and the dari CLI stop using it. You can add it again any time."
+        alert.informativeText = plan.detail ?? ""
         alert.addButton(withTitle: "Remove")
         alert.addButton(withTitle: "Cancel")
         alert.buttons.first?.hasDestructiveAction = true
+        return alert
+    }
+
+    private static func removeFailedAlert(_ plan: LinkStatus.Plan, _ error: Error) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = "Could Not Remove \(plan.providerName)"
+        alert.informativeText = error.localizedDescription
+        return alert
+    }
+
+    private func remove(_ plan: LinkStatus.Plan) {
+        guard let window else { return }
+        let alert = removeAlert(plan)
         alert.beginSheetModal(for: window) { [weak self] answer in
             guard answer == .alertFirstButtonReturn else { return }
             Task { @MainActor in
                 do {
                     try await DariCLI.disconnect(plan)
                 } catch {
-                    let failed = NSAlert()
-                    failed.messageText = "Could Not Remove \(plan.providerName)"
-                    failed.informativeText = error.localizedDescription
-                    failed.runModal()
+                    Self.removeFailedAlert(plan, error).runModal()
                 }
                 self?.onChange?()
             }
@@ -764,7 +828,9 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         userCode.isHidden = true
         input.isHidden = true
         note.isHidden = true
-        connectHelper.stringValue = "That sign-in did not finish."
+        connectHelper.isHidden = true
+        connectPane.setCustomSpacing(8, after: connectTitle)
+        connectPane.setCustomSpacing(24, after: message)
         message.stringValue = error.localizedDescription
         message.isHidden = false
         primary.title = "Try Again"
@@ -786,26 +852,28 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         connectTitle.attributedStringValue = Text.heading(kind == .chatGPT ? "Sign in with ChatGPT" : "Add \(kind.name)").attributedStringValue
         switch step {
         case .starting:
-            connectHelper.stringValue = "Starting the sign-in."
+            connectHelper.stringValue = ""
         case .browser:
-            connectHelper.stringValue = "Sign in to \(kind.name) in your browser. Then return to Dari Link to approve the app."
+            connectHelper.stringValue = "Finish in your browser."
         case .code:
-            connectHelper.stringValue = "Enter this code on the page that opened. This window continues by itself."
+            connectHelper.stringValue = "Enter this code in your browser."
             userCode.stringValue = signIn?.userCode ?? ""
-            primary.title = "Open The Page Again"
+            primary.title = "Open Again"
             primary.action = #selector(openAgain)
         case .input:
             let key = signIn?.input == "key"
             connectHelper.stringValue = key
-                ? "Copy your \(kind.name) key from the page that opened, and paste it here."
-                : "Approve on the page that opened, then paste the code it shows here."
+                ? "Paste your key from the browser."
+                : "Paste the code from your browser."
             input.field.placeholderAttributedString = NSAttributedString(string: key ? "Paste Key" : "Paste Code", attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 14, weight: .regular),
+                .font: NSFont.systemFont(ofSize: 14),
                 .foregroundColor: Theme.faint,
             ])
             primary.title = "Connect"
             primary.action = #selector(submit)
         }
+        connectHelper.isHidden = connectHelper.stringValue.isEmpty
+        connectPane.setCustomSpacing(connectHelper.isHidden ? 24 : 8, after: connectTitle)
         note.stringValue = signIn?.note ?? ""
         note.isHidden = note.stringValue.isEmpty || step == .starting || step == .browser
         userCode.isHidden = step != .code
@@ -834,6 +902,8 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         pickPane.isHidden = true
         scroll.isHidden = false
         fit()
+        // A stack view starts at its bottom edge.
+        listPane.scroll(NSPoint(x: 0, y: listPane.bounds.maxY))
     }
 
     func controlTextDidBeginEditing(_: Notification) { input.setFocused(true) }
@@ -853,3 +923,72 @@ final class ManageWindowController: NSWindowController, NSTextFieldDelegate, NSW
         window.setFrame(frame, display: true, animate: window.isVisible)
     }
 }
+
+#if DEBUG
+extension ManageWindowController {
+    /// Every state of this window, with made-up data (Gallery.swift).
+    func galleryScreens(_ shot: (String, String, NSWindow) -> Void) {
+        guard let window else { return }
+        let inkling = LocalModel(name: "inkling-2-mini", limit: 32768, installed: true, downloadGB: 17)
+        let qwen = LocalModel(name: "qwen4-35b-a3b", limit: 65536, installed: false, downloadGB: 21)
+        let muse = LocalModel(name: "muse-glimmer-1.5-30b", limit: 0, installed: false, downloadGB: 19)
+        let missing = LocalModel(name: "inkling-2-mini", limit: 32768, installed: false, downloadGB: 17)
+        let failed = [inkling.name: "Not enough free memory. Close other apps and try again."]
+        func list(_ next: LinkStatus?, _ models: [LocalModel] = [], active: String? = nil, ready: Bool = false, stopping: Bool = false,
+                  limits: String? = nil, errors: [String: String] = [:], downloading: String? = nil) {
+            status = next; localModels = models.filter(\.usable); activeModel = active; self.ready = ready; self.stopping = stopping
+            limitsError = limits; modelErrors = errors; self.downloading = downloading; visibleModelPicker = nil
+            showList(); rebuildList()
+            window.contentView?.layoutSubtreeIfNeeded()
+            listPane.scroll(NSPoint(x: 0, y: listPane.bounds.maxY))
+        }
+        list(Gallery.signedOut, [missing, qwen, muse]); shot("home-signed-out", "Home, Signed Out", window)
+        list(Gallery.empty, [missing, qwen, muse]); shot("home-empty", "Home, Signed In, Nothing Added", window)
+        list(Gallery.full, [inkling, qwen, muse], active: inkling.name, ready: true); shot("home-full", "Home, Plans And A Running Model", window)
+        list(Gallery.full, [inkling, qwen, muse], limits: "Couldn’t Refresh Limits"); shot("home-limits-stale", "Home, Limits Not Refreshed", window)
+        list(Gallery.trouble, [inkling]); shot("home-trouble", "Home, Plans Needing Attention", window)
+        list(Gallery.empty, [inkling], active: inkling.name); shot("home-model-preparing", "Home, Model Starting", window)
+        list(Gallery.empty, [inkling], active: inkling.name, stopping: true); shot("home-model-stopping", "Home, Model Stopping", window)
+        list(Gallery.empty, [inkling], errors: failed); shot("home-model-error", "Home, Model Failed", window)
+        list(Gallery.empty, [inkling, qwen], active: inkling.name, ready: true, downloading: qwen.name)
+        shot("home-model-downloading", "Home, Another Model Downloading", window)
+        list(Gallery.odd); shot("home-unknown", "Home, Unknown Sign-In And Usage", window)
+        list(Gallery.connecting); shot("home-connecting", "Home, Connecting", window)
+        list(Gallery.paused); shot("home-paused", "Home, Paused", window)
+        list(Gallery.empty)
+        showPlanPicker(); shot("add-plan", "Add A Plan", window)
+        showPlanPicker(chatGPTOnly: true); shot("add-plan-chatgpt", "Share ChatGPT, From An App's Link", window)
+        list(Gallery.empty, [missing, qwen, muse]); showModelPicker(); shot("add-model", "Add A Model", window)
+        list(Gallery.empty, [inkling, qwen, muse], active: inkling.name, ready: true); showModelPicker()
+        shot("add-model-running", "Add A Model, One Running", window)
+        list(Gallery.empty, [inkling, qwen, muse], active: inkling.name, ready: true, downloading: qwen.name); showModelPicker()
+        shot("add-model-downloading", "Add A Model, Downloading", window)
+        list(Gallery.signedOut, [missing, qwen, muse]); showModelPicker(); shot("add-model-signed-out", "Add A Model, Signed Out", window)
+        list(Gallery.empty, []); showModelPicker(); shot("add-model-none", "Add A Model, None Available", window)
+        func start(_ provider: String, _ step: Step, _ json: String = "{}") {
+            kind = PlanKind.localOnly.first { $0.provider == provider } ?? .chatGPT
+            signIn = try? JSONDecoder().decode(SignIn.self, from: Data(json.utf8))
+            show(step)
+        }
+        start("meta_muse", .starting); shot("connect-starting", "Connect, Starting", window)
+        kind = .chatGPT; signIn = nil; show(.browser); shot("connect-chatgpt", "Connect ChatGPT In The Browser", window)
+        start("openai_codex", .code, #"{"user_code":"WXYZ-1234"}"#); shot("connect-code", "Connect With A Code", window)
+        start("anthropic_claude_code", .input, #"{"input":"code"}"#); shot("connect-paste-code", "Paste A Code", window)
+        start("opencode_go", .input, #"{"input":"key"}"#); shot("connect-paste-key", "Paste A Key", window)
+        start("anthropic_claude_code", .input, #"{"input":"code"}"#)
+        fail(CocoaError(.userCancelled)); message.stringValue = "The sign-in expired. Start again."; fit()
+        shot("connect-failed", "Connect, Failed", window)
+    }
+
+    /// `restarts` is whether the model is set to start with Dari.
+    func galleryModelAlert(restarts: Bool) -> NSAlert {
+        if restarts { sharing.enable("inkling-2-mini", for: Gallery.empty) }
+        defer { sharing.disable() }
+        return modelErrorAlert(LocalModel(name: "inkling-2-mini", limit: 32768, installed: true, downloadGB: 17),
+                               "Not enough free memory. Close other apps and try again.")
+    }
+
+    func galleryRemoveAlert() -> NSAlert { removeAlert(Gallery.full.plans[0]) }
+    func galleryRemoveFailedAlert() -> NSAlert { Self.removeFailedAlert(Gallery.full.plans[0], CocoaError(.fileWriteNoPermission)) }
+}
+#endif

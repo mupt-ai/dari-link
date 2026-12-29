@@ -15,16 +15,17 @@ final class PairWindowController: NSWindowController, NSTextFieldDelegate {
     private let code = CodeField(placeholder: "K7Q-4XP", size: 22)
     private var codeField: NSTextField { code.field }
     private let message = NSTextField(wrappingLabelWithString: "")
-    private let primary = PrimaryButton()
-    private let secondary = LinkButton()
+    private let primary = ActionButton(filled: true)
+    private let secondary = ActionButton(filled: false)
     private let spinner = NSProgressIndicator()
+    private let stack = NSStackView()
     private var step = Step.start
     private var baseURL: String?
     // The state "Sign In" sent; a dari://pair link carrying it pairs at once.
     private var pendingState: String?
     /// Called once `dlink pair` has paired this Mac.
     var onPaired: (() -> Void)?
-    /// "Connect A Plan" on the last step: the Dari window, where plans are.
+    /// "Add A Plan" on the last step: the Dari window, where plans are.
     var onManage: (() -> Void)?
 
     // Where Dari Link is: `DARI_LINK_URL` for a dev or local Dari, else Dari's own.
@@ -81,7 +82,7 @@ final class PairWindowController: NSWindowController, NSTextFieldDelegate {
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
 
-        let stack = NSStackView(views: [icon, title, helper, code, message, spinner, primary, secondary])
+        for view in [icon, title, helper, code, message, spinner, primary, secondary] as [NSView] { stack.addArrangedSubview(view) }
         stack.orientation = .vertical
         stack.alignment = .centerX
         stack.spacing = 10
@@ -103,6 +104,7 @@ final class PairWindowController: NSWindowController, NSTextFieldDelegate {
             helper.widthAnchor.constraint(equalTo: stack.widthAnchor),
             message.widthAnchor.constraint(equalTo: stack.widthAnchor),
             primary.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            secondary.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
     }
 
@@ -111,45 +113,43 @@ final class PairWindowController: NSWindowController, NSTextFieldDelegate {
         switch next {
         case .start:
             title.stringValue = "Set Up Dari"
-            helper.stringValue = "Sign in to share ChatGPT with supported apps on this Mac or share a local model. You choose which apps to allow."
-            primary.title = "Sign In With Dari"
+            helper.stringValue = "Use your own models in the apps you approve."
+            primary.title = "Sign In"
             primary.action = #selector(signIn)
             // Plans connect on this Mac with or without a Dari account.
             secondary.title = "Manage Plans"
             secondary.action = #selector(addPlan)
         case .code:
             title.stringValue = "Pair This Mac"
-            helper.stringValue = "Pair if this is the code Dari Link shows."
+            helper.stringValue = "Does this match your browser?"
             primary.title = "Pair"
             primary.action = #selector(pairTyped)
             secondary.title = "Sign In Instead"
             secondary.action = #selector(startOver)
         case .waiting:
             title.stringValue = "Finish In Your Browser"
-            helper.stringValue = "Sign in to Dari there. This window continues by itself."
-            primary.title = "Open Browser Again"
+            helper.stringValue = ""
+            primary.title = "Open Again"
             primary.action = #selector(signIn)
             secondary.title = "Cancel"
             secondary.action = #selector(startOver)
         case .working:
-            title.stringValue = "Setting Up This Mac"
-            helper.stringValue = "This takes a few seconds."
+            title.stringValue = "Setting Up"
+            helper.stringValue = ""
         case .done:
-            title.stringValue = "This Mac Is Set Up"
-            let who = email.flatMap { $0.isEmpty ? nil : "Signed in as \($0). " } ?? ""
+            title.stringValue = "You’re Set Up"
+            helper.stringValue = email ?? ""
             if !hasPlans {
-                helper.stringValue = who + "Choose Sign in with ChatGPT to share with a supported app on this Mac."
-                primary.title = "Connect A Plan"
+                primary.title = "Add A Plan"
                 primary.action = #selector(addPlan)
                 secondary.title = "Done"
                 secondary.action = #selector(done)
             } else {
                 // Plans connected with the dari CLI are already here: nothing to add.
-                helper.stringValue = who + "Check Manage Plans to see what you can share. Apps need your approval."
-                primary.title = "Done"
-                primary.action = #selector(done)
-                secondary.title = "Manage Plans"
-                secondary.action = #selector(addPlan)
+                primary.title = "Manage Plans"
+                primary.action = #selector(addPlan)
+                secondary.title = "Done"
+                secondary.action = #selector(done)
             }
         }
         // Dari's mark, until the Mac is set up: then mint, as Dari confirms.
@@ -159,6 +159,8 @@ final class PairWindowController: NSWindowController, NSTextFieldDelegate {
         } else {
             icon.image = NSApp.applicationIconImage
         }
+        helper.isHidden = helper.stringValue.isEmpty
+        stack.setCustomSpacing(helper.isHidden ? 22 : 6, after: title)
         code.isHidden = next != .code
         primary.isHidden = next == .working
         primary.isEnabled = next != .working
@@ -266,7 +268,8 @@ final class PairWindowController: NSWindowController, NSTextFieldDelegate {
                 onPaired?()
             } catch {
                 show(from == .code ? .code : .start)
-                message.stringValue = error.localizedDescription
+                let reason = error.localizedDescription
+                message.stringValue = reason.prefix(1).uppercased() + reason.dropFirst()
                 message.isHidden = false
                 fit()
             }
@@ -308,12 +311,15 @@ enum Theme {
     static let error = NSColor(srgbRed: 0xE6 / 255, green: 0x67 / 255, blue: 0x67 / 255, alpha: 1)
 }
 
-/// The page's one action: ink on charcoal, full width, rounded like Link's buttons.
-final class PrimaryButton: NSButton {
+/// A full-width action, rounded like Link's buttons: filled for the main one,
+/// outlined for the other.
+final class ActionButton: NSButton {
+    private let filled: Bool
     override var isEnabled: Bool { didSet { needsDisplay = true } }
     override var title: String { didSet { needsDisplay = true } }
 
-    init() {
+    init(filled: Bool) {
+        self.filled = filled
         super.init(frame: .zero)
         isBordered = false
         focusRingType = .none
@@ -326,39 +332,24 @@ final class PrimaryButton: NSButton {
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
-        let fill = isHighlighted ? Theme.ink.withAlphaComponent(0.85) : Theme.ink
-        (isEnabled ? fill : fill.withAlphaComponent(0.4)).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+        if filled {
+            let fill = isHighlighted ? Theme.ink.withAlphaComponent(0.85) : Theme.ink
+            (isEnabled ? fill : fill.withAlphaComponent(0.4)).setFill()
+            shape.fill()
+        } else {
+            Theme.ink.withAlphaComponent(isHighlighted ? 0.1 : 0.04).setFill()
+            shape.fill()
+            Theme.edge.setStroke()
+            shape.stroke()
+        }
         let text = NSAttributedString(string: title, attributes: [
             .font: NSFont.systemFont(ofSize: 14, weight: .medium),
-            .foregroundColor: Theme.page,
+            .foregroundColor: filled ? Theme.page : Theme.ink,
         ])
         let size = text.size()
         text.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2))
     }
-}
-
-/// A quiet text button under the action.
-final class LinkButton: NSButton {
-    override var title: String {
-        didSet {
-            attributedTitle = NSAttributedString(string: title, attributes: [
-                .font: NSFont.systemFont(ofSize: 13),
-                .foregroundColor: Theme.muted,
-            ])
-        }
-    }
-
-    init() {
-        super.init(frame: .zero)
-        isBordered = false
-        focusRingType = .none
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
 }
 
 /// The code field: a rounded input with the code large and spaced, centered
@@ -366,8 +357,10 @@ final class LinkButton: NSButton {
 final class CodeField: NSView {
     let field = NSTextField()
 
-    init(placeholder: String, size: CGFloat) {
+    /// `code` is short and read letter by letter: large, spaced, and centered.
+    init(placeholder: String, size: CGFloat, code: Bool = true) {
         super.init(frame: .zero)
+        let font: NSFont = code ? .monospacedSystemFont(ofSize: size, weight: .medium) : .systemFont(ofSize: size)
         wantsLayer = true
         layer?.cornerRadius = 6
         layer?.borderWidth = 1
@@ -377,13 +370,17 @@ final class CodeField: NSView {
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.alignment = .center
+        field.alignment = code ? .center : .left
         field.usesSingleLineMode = true
         field.cell?.isScrollable = true
-        field.font = .monospacedSystemFont(ofSize: size, weight: .medium)
+        field.font = font
         field.textColor = Theme.ink
+        // An attributed placeholder ignores the field's own alignment.
+        let aligned = NSMutableParagraphStyle()
+        aligned.alignment = field.alignment
         field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
-            .font: NSFont.monospacedSystemFont(ofSize: size, weight: .medium),
+            .paragraphStyle: aligned,
+            .font: font,
             .foregroundColor: Theme.faint,
         ])
         field.translatesAutoresizingMaskIntoConstraints = false
@@ -404,3 +401,23 @@ final class CodeField: NSView {
         layer?.borderColor = (focused ? Theme.mint : Theme.edge).cgColor
     }
 }
+
+#if DEBUG
+extension PairWindowController {
+    /// Every step of this window, with made-up data (Gallery.swift).
+    func galleryScreens(_ shot: (String, String, NSWindow) -> Void) {
+        guard let window else { return }
+        show(.start); shot("setup-start", "Set Up", window)
+        show(.waiting); shot("setup-browser", "Waiting For The Browser", window)
+        show(.code); codeField.stringValue = "K7Q-4XP"; updateButton(); fit()
+        shot("setup-code", "Confirm The Pairing Code", window)
+        codeField.stringValue = ""; updateButton()
+        shot("setup-code-empty", "Pairing Code, Empty", window)
+        show(.working); shot("setup-working", "Setting Up", window)
+        show(.done, email: "ada@example.com", hasPlans: false); shot("setup-done-no-plans", "Set Up, No Plans Yet", window)
+        show(.done, email: "ada@example.com", hasPlans: true); shot("setup-done", "Set Up, With Plans", window)
+        show(.start); message.stringValue = "That code expired. Get a new one."
+        message.isHidden = false; fit(); shot("setup-error", "Pairing Failed", window)
+    }
+}
+#endif

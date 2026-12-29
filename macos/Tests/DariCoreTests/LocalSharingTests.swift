@@ -37,6 +37,7 @@ private func link(gateway: String = "running", paused: Bool = false, paired: Boo
     LocalSharing(defaults: defaults).enable("fixture-model", for: nameless)
     #expect(LocalSharing(defaults: defaults).resume(for: nameless) == nil)
     LocalSharing(defaults: defaults).enable("fixture-model", for: try link())
+    #expect(LocalSharing(defaults: defaults).model == "fixture-model")
     #expect(try LocalSharing(defaults: defaults).resume(for: link()) == "fixture-model")
     for status in try [link(paired: false), nameless, link(email: "other@example.com")] {
         LocalSharing(defaults: defaults).enable("fixture-model", for: try link())

@@ -61,7 +61,7 @@ func TestPairPauseAndUnpair(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if _, err := command("pair", "zzz-zzz", "--url", server.URL); err == nil || !strings.Contains(err.Error(), "expired or was already used") {
+	if _, err := command("pair", "zzz-zzz", "--url", server.URL); err == nil || !strings.Contains(err.Error(), "code expired") {
 		t.Fatalf("bad code: %v", err)
 	}
 	if s, _ := state.Load(); s.Paired() || *service != "" {
