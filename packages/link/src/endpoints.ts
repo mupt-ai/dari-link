@@ -3612,7 +3612,8 @@ function limitPicker(label: string, name: string, limit: string | undefined, key
  * computers it is on, joined only by the provider's own account id. A plan
  * without one (a key, an older computer, a sign-in that names none) is an
  * account of its own: two plans with one email may be two accounts, such as a
- * personal and a work ChatGPT. `id` is its first plan's.
+ * personal and a work ChatGPT. Codex's sign-in and Sign in with ChatGPT stay
+ * apart: they are approved differently. `id` is its first plan's.
  */
 type PlanAccount = { id: string; plans: LinkSubscription[] };
 
@@ -3621,7 +3622,8 @@ function accountsById(plans: readonly LinkSubscription[]): Map<string, PlanAccou
   const byKey = new Map<string, PlanAccount>();
   const byId = new Map<string, PlanAccount>();
   for (const plan of plans) {
-    const key = plan.apiKeyProvider === undefined && plan.accountId !== undefined ? `${plan.provider}\n${plan.accountId}` : `\n${plan.id}`;
+    const key = plan.apiKeyProvider === undefined && plan.accountId !== undefined 
+      ? `${plan.provider}\n${plan.accountId}\n${localChatGPT(plan)}` : `\n${plan.id}`;
     let account = byKey.get(key);
     if (account === undefined) byKey.set(key, account = { id: plan.id, plans: [] });
     account.plans.push(plan);
