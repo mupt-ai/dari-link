@@ -22,7 +22,7 @@ export type LinkExecution = {
 };
 
 export type LinkAvailability = Pick<ResolvedRouter,
-  | "enabled_models" | "model_configs" | "allow_long_context"
+  | "enabled_models" | "model_configs" | "long_context_models"
   | "model_thinking_levels" | "autorouting_enabled"
   | "link_models" | "link_unavailable" | "link_key_gateways" | "link_pins"
 >;
